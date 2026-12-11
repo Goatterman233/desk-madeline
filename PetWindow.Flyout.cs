@@ -76,6 +76,15 @@ namespace DeskMadeline
                 }
             }
             var handles = new List<IntPtr>();
+            CollectDesktopItemWindowHandles(handles);
+            IntPtr foreground = Win32.GetForegroundWindow();
+            bool paletteFront = itemPalette != null && !itemPalette.IsDisposed &&
+                itemPalette.IsHandleCreated && itemPalette.Handle == foreground;
+            if (!paletteFront && itemPalette != null && !itemPalette.IsDisposed && itemPalette.IsHandleCreated)
+                handles.Add(itemPalette.Handle);
+            if (flyout != null && !flyout.IsDisposed && flyout.IsHandleCreated)
+                handles.Add(flyout.Handle);
+            if (paletteFront) handles.Add(itemPalette.Handle);
             if (compositionHost != null && compositionHost.IsHandleCreated) handles.Add(compositionHost.Handle);
             if (IsHandleCreated) handles.Add(Handle);
             void Collect<T>(IEnumerable<T> windows) where T : Control
@@ -116,6 +125,11 @@ namespace DeskMadeline
             });
             page.Add(new FlyoutSwitch(p, Loc.T("Menu.Autonomy"), () => IdleAutonomyEnabled,
                 on => { IdleAutonomyEnabled = on; Save(); }));
+            page.Add(new FlyoutSwitch(p, Loc.T("Menu.ShowExpressions"), () => showExpressions, SetShowExpressions));
+            if (HasBadelineSupport)
+                page.Add(new FlyoutSegmented(p, Loc.T("Menu.BadelineChase"),
+                    new[] { Loc.T("Common.Off"), "1", "2", "3", "4", "5", "6" },
+                    () => badelineCount, SetBadelineCount));
             // A developer's switch, beside what it debugs: there only when the flyout is opened
             // with Shift held, so the everyday right-click stays a user's.
             if (developer)
@@ -163,6 +177,19 @@ namespace DeskMadeline
             f.Revealed(page, edgeWrapMode != 0, out showOneMonitor).Add(new FlyoutSwitch(p,
                 Loc.T("Menu.EdgeWrapOneMonitor"), () => edgeWrapOneMonitor,
                 on => { edgeWrapOneMonitor = on; pollCounter = 999; Save(); }));
+            if (HasDesktopItemsAvailable)
+            {
+                page.Add(new FlyoutHeader(p, Loc.T("Flyout.DesktopItems")));
+                var itemButtons = page.Add(new FlyoutButtons(p));
+                itemButtons.Add(Loc.T("Flyout.OpenPalette"), OpenItemPalette);
+                itemButtons.Add(Loc.T("Flyout.ClearItems"), ClearAllDesktopItems);
+
+                page.Add(new FlyoutHeader(p, Loc.T("Flyout.DesktopCourse")));
+                var courseButtons = page.Add(new FlyoutButtons(p));
+                courseButtons.Add(Loc.T("Course.Generate"), GenerateDesktopCourse);
+                courseButtons.Add(Loc.T("Course.Replay"), ReplayDesktopCourse);
+                courseButtons.Add(Loc.T("Course.Clear"), ClearDesktopCourse);
+            }
             page.Add(new FlyoutHeader(p, Loc.T("Menu.Spawn")));
             var spawn = page.Add(new FlyoutButtons(p));
             spawn.Add(Loc.T("Entity.Jellyfish"), () => Interlocked.Increment(ref pendingGliderSpawns));
@@ -187,6 +214,9 @@ namespace DeskMadeline
                 on => { InputEnabled = on; Save(); }));
             page.Add(new FlyoutSwitch(p, Loc.T("Menu.ControllerControls"), () => PadInputEnabled,
                 on => { PadInputEnabled = on; Save(); }));
+            page.Add(new FlyoutSegmented(p, Loc.T("Menu.ControllerRumble"),
+                new[] { Loc.T("Common.Off"), Loc.T("Rumble.Half"), Loc.T("Common.On") },
+                () => rumbleMode, SetRumbleMode));
             page.Add(new FlyoutSwitch(p, Loc.T("Menu.RespondUnfocused"), () => InputWhenUnfocused,
                 on => { InputWhenUnfocused = on; Save(); }));
             page.Add(new FlyoutNote(p, Loc.T("Settings.UnfocusedNote")));
@@ -327,7 +357,11 @@ namespace DeskMadeline
                 {
                     FlyoutPalette.Theme = i;
                     Save();
-                    BeginInvoke(new Action(RebuildFlyout));
+                    BeginInvoke(new Action(() =>
+                    {
+                        RebuildFlyout();
+                        RebuildItemPaletteIfOpen();
+                    }));
                 }));
             if (NeedsCelesteInstall)
             {
@@ -370,6 +404,7 @@ namespace DeskMadeline
             if (compositionHost != null)
                 Win32.SetWindowPos(compositionHost.Handle, AlwaysOnTop ? Win32.HWND_TOPMOST : Win32.HWND_NOTOPMOST,
                     0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
+            UpdateDesktopWindowsTopMost(on);
             // The switch is on the flyout: it follows her into or out of the topmost band.
             if (flyout != null && !flyout.IsDisposed)
             {
@@ -377,7 +412,7 @@ namespace DeskMadeline
                 RaisePetWindows();
             }
             // Behind a fullscreen window, she stays behind it in whichever band she is in now.
-            else if (steppedBehind != IntPtr.Zero) RaisePetWindows();
+            else if (steppedBehind != IntPtr.Zero || (itemPalette != null && !itemPalette.IsDisposed)) RaisePetWindows();
         }
 
         void SetIdleDebug(bool on)

@@ -111,9 +111,6 @@ namespace DeskMadeline
 
         // Dragging
         volatile bool dragging;
-        Point dragGrabOffset;      // physical pixels: grab point relative to feet
-        PointF cursorVel;          // physical pixels / second
-        Point lastCursor;
         /// <summary>
         /// How opaque an input-only window is: one 255th, the least Windows will still send a
         /// click to. These windows exist to be clicked and dragged and are never meant to be
@@ -268,6 +265,8 @@ namespace DeskMadeline
             // back, and any other window is just a wall.
             player.OnDashCollide = (id, direction) =>
             {
+                if (desktopItems != null && desktopItems.HasDashSolid(id))
+                    return desktopItems.OnSolidDash(id, direction);
                 if (moonMode)
                 {
                     moonWindows.Dashed(id, direction);
@@ -509,6 +508,7 @@ namespace DeskMadeline
                 SpeedMin = 10f, SpeedMax = 20f, SpeedMultiplier = .1f, LateFade = true
             };
             ApplySpriteBank();
+            InitDesktopFeatures();
             player.Sprite.Play("wakeUp");   // Play wake-up animation on startup
 
             // ---- Spawn point: bottom-center of primary working area ----
@@ -575,6 +575,7 @@ namespace DeskMadeline
                 0, 0, 0, 0, Win32.SWP_NOMOVE | Win32.SWP_NOSIZE | Win32.SWP_NOACTIVATE);
             EnumerateWindows();
             RebuildSolids(1f / 60f);
+            PrepareDesktopItems();
             player.Hair.Reset(new PointF(player.Pos.X, player.Pos.Y - 9), player.Facing);
         }
 
@@ -860,6 +861,7 @@ namespace DeskMadeline
         void Tick(float dt)
         {
             soundEffects.Update();
+            DrainPendingDesktopActions();
             if (pendingSkinId != null)
             {
                 string id = pendingSkinId;
@@ -872,6 +874,7 @@ namespace DeskMadeline
                 // A pick made during the load stays pending for the next tick.
                 Interlocked.CompareExchange(ref pendingSkinId, null, id);
                 ApplySpriteBank();
+                ReloadDesktopBankResources();
                 settings.Skin = skin?.Id ?? SkinManager.DefaultId;
                 settings.Save();
                 Log("skin -> " + (skin?.DisplayName ?? "default"));
@@ -1030,9 +1033,11 @@ namespace DeskMadeline
             // Apply pending scale change
             if (pendingScale > 0)
             {
+                int oldScale = GameScale;
                 GameScale = pendingScale;
                 pendingScale = -1;
                 presenter.Resize(GameScale);
+                HandleDesktopScaleChange(oldScale, GameScale);
                 pollCounter = 999; // Immediately re-poll platforms (units changed)
             }
 
@@ -1044,15 +1049,24 @@ namespace DeskMadeline
             }
             RebuildSolids(dt);
 
+            float step = dt * AdvanceDesktopHeartPickup(dt);
+            PrepareDesktopItems();
+            if (step == 0f)
+            {
+                AdvanceDesktopCourse();
+                return;
+            }
+
             if (introWakeUp)
             {
                 // Startup wake-up: freeze physics, play only wakeUp + hair sim; switch to idle when done.
                 float hx = 0f, hy = 0f;
                 if (HairMeta.TryGet(player.CurrentFrameId, out var wm)) { hx = wm.Offset.X; hy = wm.Offset.Y; }
-                player.UpdateHairOnly(dt, hx, hy);
-                player.Sprite.Update(dt);
+                player.UpdateHairOnly(step, hx, hy);
+                player.Sprite.Update(step);
                 // Its frame callbacks speak through her queue; nothing else drains it this frame.
                 DrainPlayerSounds();
+                AfterDesktopItemsOnly(false, default, step);
                 // wakeUp has no goto: finishing it leaves the sprite on no animation at all.
                 if (player.Sprite.CurrentAnimationID == "" && player.Sprite.LastAnimationID == "wakeUp")
                 {
@@ -1064,7 +1078,7 @@ namespace DeskMadeline
             }
 
             // Input
-            var input = SampleInput();
+            var input = SampleInput(step);
             if (wakeUpPending)
             {
                 // Deferred to the top of a frame on purpose: set mid-frame, introWakeUp's
@@ -1073,18 +1087,21 @@ namespace DeskMadeline
                 wakeUpPending = false;
                 introWakeUp = true;
                 player.PlaySprite("wakeUp", true);
+                AfterDesktopItemsOnly(false, default, step);
                 return;
             }
 
             bool frozenAtStart = player.FreezeFramesEnabled && player.IsHitStopped;
             if (!frozenAtStart)
             {
+                sceneTime += step;
+                desktopItems?.BeforePlayer(player, step, sceneTime, input);
                 // Hair/Sprite/Sweat components update before StateMachine in Player.
-                player.Sprite.Update(dt);
-                sweatSprite.Update(dt);
+                player.Sprite.Update(step);
+                sweatSprite.Update(step);
                 if (ParticlesEnabled) EmitAnimationParticles();
 
-                tiredFlashTimer += dt;
+                tiredFlashTimer += step;
                 while (tiredFlashTimer >= 0.05f)
                 {
                     tiredFlashTimer -= 0.05f;
@@ -1095,10 +1112,19 @@ namespace DeskMadeline
             // Physics
             int wasState = player.State;
             bool wasDeadOrRespawning = player.IsDead || player.IsRespawning;
+            var expressionBefore = new PetExpressions.PlayerFrame(player);
             // Napping is the shell's animation, not the player's; UpdateSprite lays her down.
             player.Napping = idleDirector.Napping;
-            player.Update(dt, input);
+            player.Update(step, input, sceneTime, CheckDesktopCollisions);
+            AfterDesktopItemsOnly(frozenAtStart, input, step);
             UpdateSoundEffects(wasState);
+            bool controlledByPlayer = !idleDirector.Engaged &&
+                (clickEscape.Active || InputWhenUnfocused || IsPetInputWindow(Win32.GetForegroundWindow()));
+            petExpressions?.Update(step, player, expressionBefore, controlledByPlayer);
+            if (!frozenAtStart && !introWakeUp && (desktopItems == null || !desktopItems.HeartPickupActive) &&
+                desktopBadeline is { Count: > 0 })
+                desktopBadeline.Advance(player, desktopWorld.NearestMonitor(player.Pos), step);
+            AdvanceDesktopCourse();
             if (!wasDeadOrRespawning) ApplyEdgeWrap();
 
             bool playerRespawningNow = player.IsRespawning;
@@ -1129,7 +1155,7 @@ namespace DeskMadeline
 
             // An entity of the scene, so behind the freeze-frame return like the rest of them.
             grabbyIcon.Update(!player.IsDead && !player.IsPreDeath &&
-                grabInput.Mode == GrabModes.Toggle && grabCheck, dt);
+                grabInput.Mode == GrabModes.Toggle && grabCheck, step);
 
             // UpdateSprite ran inside player.Update and chose her animation there.
             bool restartSweat = player.SweatAnimSequenceCount != observedSweatAnimSequenceCount;
@@ -1146,8 +1172,8 @@ namespace DeskMadeline
                 hairX = hairMeta.Offset.X;
                 hairY = hairMeta.Offset.Y;
             }
-            player.UpdateHairOnly(dt, hairX, hairY);
-            UpdateCatTail(dt);
+            player.UpdateHairOnly(step, hairX, hairY);
+            UpdateCatTail(step);
 
             // DashBegin starts freeze mid-update, after sprite selection and hair
             // anchoring, but before DashCoroutine creates slash/trail effects.
@@ -1165,7 +1191,7 @@ namespace DeskMadeline
 
             foreach (Glider glider in gliders)
             {
-                glider.Update(dt, input, player.Solids, player.MinX, player.MaxX);
+                glider.Update(step, input, player.Solids, player.MinX, player.MaxX);
                 while (glider.SoundEvents.Count > 0)
                 {
                     PlayerSoundEvent sound = glider.SoundEvents.Dequeue();
@@ -1182,7 +1208,7 @@ namespace DeskMadeline
 
             foreach (TheoCrystal theo in theos)
             {
-                theo.Update(dt, player, player.Solids, seekerWorldBounds);
+                theo.Update(step, player, player.Solids, seekerWorldBounds);
                 while (theo.SoundEvents.Count > 0)
                 {
                     PlayerSoundEvent sound = theo.SoundEvents.Dequeue();
@@ -1203,7 +1229,7 @@ namespace DeskMadeline
             {
                 if (bumper.Removed) { RequestBumperRemoval(bumper); continue; }
                 int hitsBefore = bumper.Hits;
-                bumper.Update(dt, player);
+                bumper.Update(step, player);
                 while (bumper.SoundEvents.Count > 0)
                 {
                     PlayerSoundEvent sound = bumper.SoundEvents.Dequeue();
@@ -1231,7 +1257,7 @@ namespace DeskMadeline
             foreach (Puffer puffer in puffers)
             {
                 if (puffer.Removed) { RequestPufferRemoval(puffer); continue; }
-                puffer.Update(dt, player, player.Solids, theos, seekerWorldBounds.Bottom);
+                puffer.Update(step, player, player.Solids, theos, seekerWorldBounds.Bottom);
                 while (puffer.SoundEvents.Count > 0)
                 {
                     PlayerSoundEvent sound = puffer.SoundEvents.Dequeue();
@@ -1256,8 +1282,8 @@ namespace DeskMadeline
                 // with it. Nothing else reaps a seeker that decided its own end -- removal has
                 // always come from the tray or from a request, and a crush is neither.
                 if (seeker.Removed) { RequestSeekerRemoval(seeker); continue; }
-                if (seekerRespawnDormant) seeker.UpdateDormant(dt, player.Solids, seekerWorldBounds);
-                else seeker.Update(dt, player, player.Solids, seekerWorldBounds, seekerCamera, theos);
+                if (seekerRespawnDormant) seeker.UpdateDormant(step, player.Solids, seekerWorldBounds);
+                else seeker.Update(step, player, player.Solids, seekerWorldBounds, seekerCamera, theos);
                 while (seeker.SoundEvents.Count > 0)
                 {
                     PlayerSoundEvent sound = seeker.SoundEvents.Dequeue();
@@ -1282,7 +1308,7 @@ namespace DeskMadeline
                 }
             }
 
-            UpdateWavedashWaves(dt);
+            UpdateWavedashWaves(step);
 
             // Back onto a display first; only a position no display can account for resets.
             SnapIntoView();
@@ -1293,9 +1319,9 @@ namespace DeskMadeline
             // Particles (run/land/jump/dash) + dash slash timing
             if (ParticlesEnabled)
             {
-                EmitPlayerParticles(dt, wasState);
-                particles.Update(dt);
-                seekerParticles.Update(dt);
+                EmitPlayerParticles(step, wasState);
+                particles.Update(step);
+                seekerParticles.Update(step);
             }
             else
             {
@@ -1306,7 +1332,7 @@ namespace DeskMadeline
                 observedLandingEffectCount = player.LandingEffectCount;
             }
 
-            UpdateDashCoreVisuals(dt);
+            UpdateDashCoreVisuals(step);
         }
 
         static Color Rgb(int value) => Color.FromArgb((value >> 16) & 255, (value >> 8) & 255, value & 255);
@@ -1363,6 +1389,8 @@ namespace DeskMadeline
             if (wasState == Player.StDreamDash && player.State != Player.StDreamDash)
                 soundEffects.StopLoop();
             DrainPlayerSounds();
+            if (player.State == Player.StStarFly)
+                soundEffects.SetLoopParameter(Player.StarFlyLoop, "feather_speed", player.StarFlyHasInput ? 1f : 0f);
             if (player.Ducking != soundDucking)
             {
                 // orig_Update sounds the duck wherever it happens, but standing up only counts
@@ -1396,6 +1424,7 @@ namespace DeskMadeline
             while (player.SoundEvents.Count > 0)
             {
                 PlayerSoundEvent sound = player.SoundEvents.Dequeue();
+                desktopBadeline?.RecordSound(sound);
                 if (sound.IsStop) { soundEffects.StopLoop(sound.Key); continue; }
                 if (sound.Key != null) { soundEffects.PlayKept(sound.Key, sound.Path); continue; }
                 soundEffects.Play(sound.Path, sound.Parameter, sound.Value);
@@ -1865,19 +1894,21 @@ namespace DeskMadeline
             }
         }
 
-        PetInput SampleInput()
+        PetInput SampleInput(float dt)
         {
             var input = new PetInput();
             // GetAsyncKeyState and XInput are both global. By default they are gated to
             // this pet's focus; the explicit menu opt-in permits reading them while
             // unfocused. No hook is installed and keys are never swallowed from other apps.
-            bool blocked = dragging || draggedGlider != null || draggedTheo != null ||
+            bool itemDragging = desktopItems != null && desktopItems.IsDragging;
+            bool blocked = dragging || desktopDragActive || itemDragging ||
+                draggedGlider != null || draggedTheo != null ||
                 draggedSeeker != null || draggedBumper != null || draggedPuffer != null ||
                 (!InputWhenUnfocused && !IsPetInputWindow(Win32.GetForegroundWindow())) ||
                 // Keys pressed in a fullscreen game are the game's, whatever the opt-in says.
                 (avoidFullscreen && foregroundFullscreen);
-            bool useKeys = InputEnabled && !blocked;
-            bool usePad = PadInputEnabled && !blocked;
+            bool useKeys = InputEnabled && !blocked && !clickEscape.Active;
+            bool usePad = PadInputEnabled && !blocked && !clickEscape.Active;
 
             // Read on every frame, gated or not, the way MInput.Update does: what is wanted from
             // a gated frame is that it be remembered, so that a key still held when the pet is
@@ -1886,7 +1917,20 @@ namespace DeskMadeline
             PadState pad = PadInputEnabled ? XInputPad.Poll() : default;
             PadState padBefore = prevPad;
             prevPad = pad;
-            realInputThisFrame = dragging || draggedGlider != null || draggedTheo != null ||
+            controllerRumble?.Advance(dt, pad.ConnectedMask,
+                PadInputEnabled && !blocked && !player.BeingDragged);
+
+            if (clickEscape.Active)
+            {
+                realInputThisFrame = true;
+                grabCheck = false;
+                idleDirector.NoteRealInput();
+                idleDirector.ConsumeWakeRequest();
+                return clickEscape.Sample(player, dt);
+            }
+
+            realInputThisFrame = dragging || desktopDragActive || itemDragging ||
+                draggedGlider != null || draggedTheo != null ||
                 draggedSeeker != null || draggedBumper != null || draggedPuffer != null;
             // A gated frame gives her nothing of the player's, a latched Toggle included: the
             // latch waits for focus to come back, as a held key would be read again.
@@ -1918,11 +1962,16 @@ namespace DeskMadeline
             input.GliderMoveY = gliderMoveY.Update(
                 Held(PetAction.Up, PadBindings.GliderMoveYThreshold),
                 Held(PetAction.Down, PadBindings.GliderMoveYThreshold));
-            // Input.Feather is a joystick on the move bindings at the aim deadzone.
-            input.FeatherX = featherX.Update(Held(PetAction.Left, PadBindings.AimThreshold),
+            // Input.Feather is a joystick on the move bindings at the aim deadzone; preserve
+            // continuous left-stick angles when a controller is deflected beyond the deadzone.
+            float digitalFeatherX = featherX.Update(Held(PetAction.Left, PadBindings.AimThreshold),
                 Held(PetAction.Right, PadBindings.AimThreshold));
-            input.FeatherY = featherY.Update(Held(PetAction.Up, PadBindings.AimThreshold),
+            float digitalFeatherY = featherY.Update(Held(PetAction.Up, PadBindings.AimThreshold),
                 Held(PetAction.Down, PadBindings.AimThreshold));
+            bool analogFeather = usePad && (pad.LeftX * pad.LeftX + pad.LeftY * pad.LeftY) >=
+                PadBindings.AimThreshold * PadBindings.AimThreshold;
+            input.FeatherX = analogFeather ? pad.LeftX : digitalFeatherX;
+            input.FeatherY = analogFeather ? -pad.LeftY : digitalFeatherY;
             input.JumpHeld = jump;
             grabCheck = grabInput.Check(grab);
             input.GrabHeld = grabCheck;
@@ -1961,7 +2010,8 @@ namespace DeskMadeline
         /// </summary>
         PetInput AutonomyOr(PetInput real)
         {
-            if (realInputThisFrame)
+            if (realInputThisFrame || desktopItems?.Course != null ||
+                desktopItems?.HeartPickupActive == true || clickEscape.Active)
             {
                 if (IdleDebugWanted) IdleDebugText = "the player is at the keys";
                 idleDirector.NoteRealInput();
@@ -2066,6 +2116,7 @@ namespace DeskMadeline
         internal bool IsPetInputWindow(IntPtr hwnd)
         {
             if (hwnd == Handle) return true;
+            if (HasDesktopItemWindow(hwnd)) return true;
             lock (gliderWindowLock)
                 if (gliderWindows.Values.Any(window => window.IsHandleCreated && window.Handle == hwnd)) return true;
             lock (theoWindowLock)
@@ -2851,8 +2902,8 @@ namespace DeskMadeline
                 // frames out of six holding still, and a clock that only ran when something had
                 // already moved would wind down and stop. The geometry is last frame's, which
                 // is exactly right: nothing moved.
-                if (moonMode) DriftMoonWindows(dt, player.Solids, zorder);
-                else if (kevinMode) DriveKevinWindows(dt, player.Solids, zorder);
+                if (moonMode) DriftMoonWindows(dt, desktopWorld.BaseSolids, zorder);
+                else if (kevinMode) DriveKevinWindows(dt, desktopWorld.BaseSolids, zorder);
                 return;
             }
             polledWindows = zorder;
@@ -2883,7 +2934,7 @@ namespace DeskMadeline
                             if (TryToSolid(window.Handle, p, dreamBlockMode, out Solid filled))
                             {
                                 filled.LiftX = lift.X; filled.LiftY = lift.Y;
-                                (waterMode ? waters : solids).Add(filled);
+                                AddOutsideCourse(waterMode ? waters : solids, filled);
                             }
                     }
                     else
@@ -2895,7 +2946,7 @@ namespace DeskMadeline
                                 if (TryToSolid(window.Handle, p, false, out Solid piece))
                                 {
                                     piece.LiftX = lift.X; piece.LiftY = lift.Y;
-                                    solids.Add(piece);
+                                    AddOutsideCourse(solids, piece);
                                 }
                         }
                     }
@@ -2984,8 +3035,10 @@ namespace DeskMadeline
             // being dragged upwards is below where it is now, so the step that should have
             // been blocked was allowed, and she was left inside a border that had already
             // risen past her. Inside is where a solid stops holding her up.
+            SyncDesktopWorld(solids);
             player.Solids = solids;
             player.Waters = waters;
+            PrepareDesktopItems();
 
             // The window underfoot moved: she goes with it. Player.RideAlong keeps the
             // fraction that will not fit in a whole game pixel.
@@ -3367,6 +3420,13 @@ namespace DeskMadeline
                 }
                 else
                 {
+                    if (player.StarFlyOutline)
+                    {
+                        DrawBody(g, bodyAnchorX - 1f, bodyAnchorY, Color.Black);
+                        DrawBody(g, bodyAnchorX + 1f, bodyAnchorY, Color.Black);
+                        DrawBody(g, bodyAnchorX, bodyAnchorY - 1f, Color.Black);
+                        DrawBody(g, bodyAnchorX, bodyAnchorY + 1f, Color.Black);
+                    }
                     // Draw hair behind the body (hair first, body on top). Which frames get
                     // any is PlayerSprite.HasHair's question, and its answer is the frame
                     // table: the sleep sheet says hair="" outright, and the wakeUp sheet she
@@ -3492,10 +3552,14 @@ namespace DeskMadeline
             AppendPufferOverlays(trailStamps, ref trailCount, burstScratch);
             AppendDeathBursts(1f / 60f, trailStamps, ref trailCount, burstScratch);
             if (hitboxesEnabled) AppendActorDebugStamps(ref trailCount);
-            presenter.Present(canvas, canvasChanged, left, top, trailStamps, trailCount, foregroundStart);
+            BuildDesktopLayers(s);
+            presenter.Present(canvas, canvasChanged, left, top, trailStamps, trailCount, foregroundStart,
+                renderDesktopLayers, desktopItems?.HeartPickupForeground == true);
+            FinalizeDesktopRenderFrame();
             // Present uploads what it was given, so the burst frames can go now.
             foreach (Bitmap burst in burstScratch) burst.Dispose();
             burstScratch.Clear();
+            SyncDesktopItemWindows(s);
 
             // The entity windows are placed on whole game pixels rather than at the precision
             // their positions carry, so that they line up with the sprite the presenter draws
@@ -4047,15 +4111,17 @@ namespace DeskMadeline
                 float left = flip ? anchorX - (frame.Width - origin.X) * sx : anchorX - origin.X * sx;
                 float x = SnapPx(left), y = SnapPx(anchorY - origin.Y * sy);
                 float w = SnapPx(frame.Width * sx), h = SnapPx(frame.Height * sy);
+                Color effectiveBody = bodyColor.ToArgb() == Color.White.ToArgb() && player.State == Player.StStarFly
+                    ? player.StarFlySpriteColor : bodyColor;
                 // SpriteRenderHook_ColorGrade: the frame through the grade, and MixHair's tint of
                 // the mask colour when TintMaskWithHair is on.
                 Bitmap grade = skin?.CurrentGrade == null ? null : Sprites.Get(skin.CurrentGrade, false);
                 Color? mix = skin?.Character.TintMaskWithHair == true
-                    ? (player.HairColor.ToArgb() != bodyColor.ToArgb() ? player.HairColor : Color.White)
+                    ? (player.HairColor.ToArgb() != effectiveBody.ToArgb() ? player.HairColor : Color.White)
                     : (Color?)null;
                 bool after = skin?.Character.ColorGradingAfterColored == true && grade != null;
-                frame = SmhShader.Apply(frame, grade, after, bodyColor, mix, skin?.Character.MaskMode ?? 0);
-                Color tint = after ? Color.White : bodyColor;
+                frame = SmhShader.Apply(frame, grade, after, effectiveBody, mix, skin?.Character.MaskMode ?? 0);
+                Color tint = after ? Color.White : effectiveBody;
                 if (tint.ToArgb() != Color.White.ToArgb())
                     Sprites.DrawTinted(g, frame, tint, x, y, w, h);
                 else
@@ -4067,6 +4133,12 @@ namespace DeskMadeline
                     Bitmap paintedHair = Sprites.BakedHairMask(player.CurrentFrameId, flip);
                     if (paintedHair != null)
                         Sprites.DrawTinted(g, paintedHair, player.HairColor, x, y, w, h);
+                }
+                if (bodyColor.ToArgb() == Color.White.ToArgb() && player.AnimId == "startStarFly" &&
+                    Sprites.Get(FormattableString.Invariant($"startStarFlyWhite{player.Sprite.CurrentAnimationFrame:00}"), flip) is Bitmap white)
+                {
+                    float alpha = player.Sprite.CurrentAnimationFrame / (float)Math.Max(1, player.Sprite.CurrentAnimationTotalFrames);
+                    Sprites.DrawTinted(g, white, Player.StarFlyGold, x, y, w, h, alpha);
                 }
             }
         }
@@ -4374,6 +4446,13 @@ namespace DeskMadeline
             List<Solid> allSolids = player.Solids;
             foreach (var solid in allSolids)
                 DrawSolidHitbox(g, allSolids, solid, camX, camY, solidBrush);
+            if (player.JumpThrus != null && player.JumpThrus.Count > 0)
+            {
+                using var jumpThruBrush = new SolidBrush(Color.Yellow);
+                foreach (var jumpThru in player.JumpThrus)
+                    DrawHollowRect(g, jumpThru.L - camX, jumpThru.T - camY,
+                        jumpThru.R - jumpThru.L, jumpThru.B - jumpThru.T, jumpThruBrush);
+            }
             float playerHeight = player.Ducking ? 6f : 11f;
             using var playerBrush = new SolidBrush(Color.Lime);
             DrawHollowRect(g, player.Pos.X - 4f - camX, player.Pos.Y - playerHeight - camY,
@@ -4607,53 +4686,39 @@ namespace DeskMadeline
             => Sprites.DrawTinted(g, tex, c, x, y, w, h, alpha);
 
         // ================= Mouse drag =================
+        bool madelinePointerDown;
+
         protected override void WndProc(ref Message m)
         {
             const int WM_LBUTTONDOWN = 0x0201;
             const int WM_MOUSEMOVE = 0x0200;
             const int WM_LBUTTONUP = 0x0202;
             const int WM_RBUTTONUP = 0x0205;
+            const int WM_CAPTURECHANGED = 0x0215;
 
             switch (m.Msg)
             {
                 case WM_LBUTTONDOWN:
                     // Normally removing WS_EX_NOACTIVATE already activates on mouse-down; explicit
                     // Activate also covers odd activation behavior from some layered windows / window managers.
-                    Activate();
-                    dragging = true;
-                    player.BeingDragged = true;
-                    var feet = new Point((int)(player.Pos.X * GameScale), (int)(player.Pos.Y * GameScale));
-                    dragGrabOffset = new Point(feet.X - Cursor.Position.X, feet.Y - Cursor.Position.Y);
-                    lastCursor = Cursor.Position;
-                    cursorVel = new PointF(0, 0);
+                    madelinePointerDown = true;
+                    HandleMadelineMouseDown();
                     break;
                 case WM_MOUSEMOVE:
-                    if (dragging)
-                    {
-                        var cur = Cursor.Position;
-                        float dt = 1f / 60f;
-                        cursorVel = new PointF(
-                            cursorVel.X * 0.7f + (cur.X - lastCursor.X) / dt * 0.3f,
-                            cursorVel.Y * 0.7f + (cur.Y - lastCursor.Y) / dt * 0.3f);
-                        lastCursor = cur;
-                        // Whole game pixels only: the physics grid the climb checks rely on.
-                        player.Pos = new PointF(
-                            ToGamePixels(cur.X + dragGrabOffset.X),
-                            ToGamePixels(cur.Y + dragGrabOffset.Y));
-                    }
+                    if (madelinePointerDown) HandleMadelineMouseMove();
                     break;
                 case WM_LBUTTONUP:
-                    if (dragging)
+                    if (madelinePointerDown)
                     {
-                        dragging = false;
-                        player.BeingDragged = false;
-                        // Throw: inherit mouse velocity (convert to game units, clamp)
-                        float vx = cursorVel.X / GameScale * 0.6f;
-                        float vy = cursorVel.Y / GameScale * 0.6f;
-                        float len = (float)Math.Sqrt(vx * vx + vy * vy);
-                        if (len > 400) { vx = vx / len * 400; vy = vy / len * 400; }
-                        if (len > 30) player.Speed = new PointF(vx, vy);
-                        else player.Speed = new PointF(0, 0);
+                        madelinePointerDown = false;
+                        HandleMadelineMouseUp(cancel: false);
+                    }
+                    break;
+                case WM_CAPTURECHANGED:
+                    if (madelinePointerDown)
+                    {
+                        madelinePointerDown = false;
+                        HandleMadelineMouseUp(cancel: true);
                     }
                     break;
                 case WM_RBUTTONUP:
@@ -4673,6 +4738,9 @@ namespace DeskMadeline
             settings.PadInputEnabled = PadInputEnabled;
             settings.InputWhenUnfocused = InputWhenUnfocused;
             settings.IdleAutonomy = IdleAutonomyEnabled;
+            settings.ShowExpressions = showExpressions;
+            settings.BadelineCount = badelineCount;
+            settings.RumbleMode = rumbleMode;
             settings.AlwaysOnTop = AlwaysOnTop;
             settings.ParticlesEnabled = ParticlesEnabled;
             settings.FreezeFramesEnabled = player.FreezeFramesEnabled;
@@ -4853,6 +4921,7 @@ namespace DeskMadeline
             {
                 tray.Text = Loc.T("App.Name");
                 RebuildFlyout();
+                RebuildItemPaletteIfOpen();
             }));
         }
 
@@ -5075,14 +5144,27 @@ namespace DeskMadeline
         // Reset: appear at top-center of the current screen, then free-fall
         void ResetPosition()
         {
+            if (loopThread != null && running && Thread.CurrentThread != loopThread)
+            {
+                EnqueueDesktopAction(ResetPositionCore);
+                return;
+            }
+            ResetPositionCore();
+        }
+
+        void ResetPositionCore()
+        {
             // Clamp into the virtual screen first (prevents wrong monitor pick when coords overflow during infinite fall)
             var vs = SystemInformation.VirtualScreen;
             float px = Math.Max(vs.Left, Math.Min(player.Pos.X * GameScale, vs.Right - 1f));
             float py = Math.Max(vs.Top, Math.Min(player.Pos.Y * GameScale, vs.Bottom - 1f));
             var sc = Screen.FromPoint(new Point((int)px, (int)py));
             var wa = sc.WorkingArea;
+            ResetDesktopFeaturesForReset();
             player.ResetTo(new PointF(ToGamePixels((wa.Left + wa.Right) / 2), ToGamePixels(wa.Top) + 5));
+            player.SoundEvents.Clear();
             dragging = false;
+            desktopDragActive = false;
             if (introWakeUp)
             {
                 introWakeUp = false;
@@ -5112,6 +5194,7 @@ namespace DeskMadeline
             // desk untidied. After the join, so the loop cannot drift them again afterwards.
             moonWindows.Restore();
             kevinWindows.Restore();
+            DisposeDesktopFeatures();
             soundEffects.Dispose();
             tray.Visible = false;
             tray.Dispose();
