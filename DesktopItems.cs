@@ -5,7 +5,8 @@ using System.Linq;
 
 namespace DeskMadeline
 {
-    // The order is shared with saved placements and matches the macOS port's enum values.
+    // The order is shared with saved placements and matches the macOS port's enum values,
+    // with Windows Spawn-module actors (Theo, Seeker) appended at the end.
     internal enum DesktopItemKind
     {
         Refill, ZipMover, DustBunny, Cloud, Feather, Spring,
@@ -13,6 +14,7 @@ namespace DeskMadeline
         Bumper, WallSpringLeft, WallSpringRight, DreamBlock, PinkCloud, DoubleRefill, CrumblePlatform,
         SwapBlock, KevinBlock, Puffer, Jellyfish, Strawberry, TouchSwitch, SwitchGate,
         CassetteBlue, CassettePink, CassetteYellow, CassetteGreen, CoreBlock, CoreToggle, Heart,
+        Theo, Seeker,
     }
 
     internal readonly record struct DesktopItemPlacement(DesktopItemKind Kind, float X, float Y,
@@ -24,7 +26,8 @@ namespace DeskMadeline
     }
 
     internal readonly record struct DesktopItemFrame(Player Player, float Dt, float Time,
-        Action<string> Play, Action<RumbleStrength, RumbleLength> Rumble, PetInput Input = default)
+        Action<string> Play, Action<RumbleStrength, RumbleLength> Rumble, PetInput Input = default,
+        IList<TheoCrystal> Theos = null, bool SeekersDormant = false)
     {
         public bool OnInterval(float interval, float offset = 0f) =>
             (int)((Time + offset - Dt) / interval) < (int)((Time + offset) / interval);
@@ -37,12 +40,22 @@ namespace DeskMadeline
         public readonly List<Solid> BaseSolids = new List<Solid>();
         public readonly List<RectangleF> Monitors = new List<RectangleF>();
         public readonly List<RectangleF> DisplayFrames = new List<RectangleF>();
+        public RectangleF VirtualBounds;
         public RectangleF CourseArena;
 
         public static float ToGame(float physical, int scale) => (float)Math.Floor(physical / (double)scale + 0.5);
 
         public RectangleF NearestMonitor(PointF point) => Nearest(Monitors, point);
         public RectangleF NearestDisplayFrame(PointF point) => Nearest(DisplayFrames.Count > 0 ? DisplayFrames : Monitors, point);
+
+        public RectangleF ActorWorldBounds(PointF fallbackAnchor)
+        {
+            if (!VirtualBounds.IsEmpty) return VirtualBounds;
+            RectangleF bounds = RectangleF.Empty;
+            foreach (RectangleF rect in Monitors)
+                bounds = bounds.IsEmpty ? rect : RectangleF.Union(bounds, rect);
+            return bounds.IsEmpty ? new RectangleF(fallbackAnchor.X - 320f, fallbackAnchor.Y - 180f, 640f, 360f) : bounds;
+        }
 
         static RectangleF Nearest(List<RectangleF> list, PointF point)
         {
@@ -66,6 +79,10 @@ namespace DeskMadeline
         readonly List<DesktopItemPlacement> unavailable = new List<DesktopItemPlacement>();
         readonly List<DesktopLayer> layers = new List<DesktopLayer>();
         readonly List<Solid> solids = new List<Solid>(), jumpThrus = new List<Solid>();
+        readonly List<Glider> gliders = new List<Glider>();
+        readonly List<TheoCrystal> theos = new List<TheoCrystal>();
+        readonly List<Seeker> seekers = new List<Seeker>();
+        readonly List<Puffer> puffers = new List<Puffer>();
         readonly HashSet<IntPtr> desktopSolidIds = new HashSet<IntPtr>();
         readonly SpriteBloom bloom = new SpriteBloom(Sprites.Get("refillBloom", false));
         readonly Action<string> play;
@@ -80,9 +97,15 @@ namespace DeskMadeline
         int dragScale;
         DesktopItemPlacement startPlacement, dragOrigin;
         PointF startPointer;
+        bool seekersDormant;
 
         public int Count => items.Count;
         public bool IsDragging => grabbed != null;
+        public bool SeekersDormant => seekersDormant;
+        public List<Glider> Gliders => gliders;
+        public List<TheoCrystal> Theos => theos;
+        public List<Seeker> Seekers => seekers;
+        public List<Puffer> Puffers => puffers;
 
         public DesktopItems(Action<string> play, Action<RumbleStrength, RumbleLength> rumble, SoundEffects audio = null)
         {
@@ -90,6 +113,16 @@ namespace DeskMadeline
             this.rumble = rumble;
             this.audio = audio;
         }
+
+        public void OnPlayerRespawn(PointF playerCenter)
+        {
+            seekersDormant = true;
+            foreach (DesktopItem item in items)
+                if (item is DesktopSeeker seeker)
+                    seeker.ResetForRespawn(playerCenter);
+        }
+
+        public void WakeSeekers() => seekersDormant = false;
 
         DesktopItem Create(int id, DesktopItemPlacement placement) => placement.Kind switch
         {
@@ -264,6 +297,10 @@ namespace DeskMadeline
             solids.AddRange(world.BaseSolids);
             jumpThrus.Clear();
             holdables.Clear();
+            gliders.Clear();
+            theos.Clear();
+            seekers.Clear();
+            puffers.Clear();
             if (externalHoldables != null) holdables.AddRange(externalHoldables);
             dashSolids.Clear();
             desktopSolidIds.Clear();
@@ -274,7 +311,24 @@ namespace DeskMadeline
                 item.UpdatedBeforePlayer = item.UpdatesBeforePlayer;
                 item.PlatformIndex = -1;
                 if (item.Held) continue;
-                if (item is DesktopJellyfish jellyfish) holdables.Add(jellyfish.Actor);
+                if (item is DesktopJellyfish jellyfish)
+                {
+                    holdables.Add(jellyfish.Actor);
+                    gliders.Add(jellyfish.Actor);
+                }
+                else if (item is DesktopTheo theo)
+                {
+                    holdables.Add(theo.Actor);
+                    theos.Add(theo.Actor);
+                }
+                else if (item is DesktopSeeker seeker)
+                {
+                    if (!seeker.Actor.Removed) seekers.Add(seeker.Actor);
+                }
+                else if (item is DesktopPuffer puffer)
+                {
+                    if (!puffer.Actor.Removed) puffers.Add(puffer.Actor);
+                }
                 if (item is IDesktopDashSolid dashSolid) dashSolids[item.SolidKey] = dashSolid;
                 if (item is DesktopSolidItem { Collidable: true } movingSolid)
                 {
@@ -301,7 +355,7 @@ namespace DeskMadeline
 
         public void BeforePlayer(Player player, float dt, float time, PetInput input = default)
         {
-            var frame = new DesktopItemFrame(player, dt, time, play, rumble, input);
+            var frame = new DesktopItemFrame(player, dt, time, play, rumble, input, theos, seekersDormant);
             AdvanceMechanisms(frame);
             foreach (DesktopItem item in items)
                 if (item.UpdatedBeforePlayer && !item.Held) item.Advance(frame);
@@ -338,7 +392,7 @@ namespace DeskMadeline
 
         public bool AfterPlayer(Player player, float dt, float time, PetInput input = default)
         {
-            var frame = new DesktopItemFrame(player, dt, time, play, rumble, input);
+            var frame = new DesktopItemFrame(player, dt, time, play, rumble, input, theos, seekersDormant);
             bool freeze = false;
             foreach (DesktopItem item in items)
             {
@@ -369,8 +423,13 @@ namespace DeskMadeline
             foreach (DesktopItem item in items) item.Dispose();
             items.Clear();
             unavailable.Clear();
+            gliders.Clear();
+            theos.Clear();
+            seekers.Clear();
+            puffers.Clear();
             grabbed = null;
             activeHeart = null;
+            seekersDormant = false;
             ClearCourseState();
             ClearMechanisms();
         }

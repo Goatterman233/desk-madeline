@@ -30,6 +30,8 @@ namespace DeskMadeline
             DesktopItemKind.KevinBlock => new DesktopKevinBlock(id, placement, bloom, audio),
             DesktopItemKind.Puffer => new DesktopPuffer(id, placement, bloom, audio),
             DesktopItemKind.Jellyfish => new DesktopJellyfish(id, placement, bloom, audio),
+            DesktopItemKind.Theo => new DesktopTheo(id, placement, audio),
+            DesktopItemKind.Seeker => new DesktopSeeker(id, placement, audio),
             DesktopItemKind.Strawberry => new DesktopStrawberry(id, placement, bloom),
             DesktopItemKind.TouchSwitch => new DesktopTouchSwitch(id, placement, bloom),
             DesktopItemKind.SwitchGate => new DesktopSwitchGate(id, placement, bloom),

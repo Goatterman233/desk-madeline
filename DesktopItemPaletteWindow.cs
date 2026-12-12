@@ -8,7 +8,7 @@ using System.Windows.Forms;
 namespace DeskMadeline
 {
     /// <summary>
-    /// Floating palette of all 35 placeable Celeste desktop level elements. Styled with the
+    /// Floating palette of all 37 placeable Celeste desktop level elements. Styled with the
     /// flyout palette so it matches Windows light/dark theme and DWM rounded corners.
     /// </summary>
     internal sealed class DesktopItemPaletteWindow : Form
@@ -18,7 +18,7 @@ namespace DeskMadeline
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2, DWMWA_BORDER_COLOR = 34;
         const int CS_DROPSHADOW = 0x20000, WS_EX_TOOLWINDOW = 0x80;
 
-        /// <summary>Curated palette order matching the macOS port.</summary>
+        /// <summary>Curated palette order matching the macOS port plus Theo Crystal and Seeker.</summary>
         internal static readonly DesktopItemKind[] Order =
         {
             DesktopItemKind.Heart,
@@ -47,6 +47,8 @@ namespace DeskMadeline
             DesktopItemKind.DustBunny,
             DesktopItemKind.Puffer,
             DesktopItemKind.Jellyfish,
+            DesktopItemKind.Theo,
+            DesktopItemKind.Seeker,
             DesktopItemKind.Strawberry,
             DesktopItemKind.TouchSwitch,
             DesktopItemKind.SwitchGate,
@@ -57,6 +59,16 @@ namespace DeskMadeline
             DesktopItemKind.CoreBlock,
             DesktopItemKind.CoreToggle,
         };
+
+        internal const int CloseButtonSize = 28;
+        internal const int CloseButtonMargin = 8;
+
+        internal static Rectangle CloseButtonBounds(int headerWidth, int headerHeight)
+        {
+            int x = Math.Max(CloseButtonMargin, headerWidth - CloseButtonSize - CloseButtonMargin);
+            int y = Math.Max(4, (headerHeight - CloseButtonSize) / 2);
+            return new Rectangle(x, y, CloseButtonSize, CloseButtonSize);
+        }
 
         readonly PetWindow owner;
         readonly FlyoutPalette palette;
@@ -110,7 +122,7 @@ namespace DeskMadeline
             header = new Panel
             {
                 Dock = DockStyle.Top,
-                Height = headerH,
+                Size = new Size(contentW, headerH),
                 BackColor = palette.Back,
                 Padding = new Padding(pad, 10, pad, 6),
             };
@@ -125,13 +137,19 @@ namespace DeskMadeline
 
             closeButton = new CloseButton(palette)
             {
-                Size = new Size(28, 28),
-                Location = new Point(contentW - 28 - 8, 8),
-                Anchor = AnchorStyles.Top | AnchorStyles.Right,
+                Bounds = CloseButtonBounds(contentW, headerH),
             };
             closeButton.Click += (_, _) => Close();
             toolTip.SetToolTip(closeButton, Loc.T("Common.Close"));
+            header.Resize += (_, _) =>
+            {
+                closeButton.Bounds = CloseButtonBounds(header.ClientSize.Width, header.ClientSize.Height);
+                int maxLabelW = Math.Max(40, closeButton.Left - pad - 6);
+                titleLabel.MaximumSize = new Size(maxLabelW, 0);
+                hintLabel.MaximumSize = new Size(maxLabelW, 0);
+            };
 
+            int initialLabelW = Math.Max(40, closeButton.Left - pad - 6);
             titleFont = new Font(Font, FontStyle.Bold);
             titleLabel = new Label
             {
@@ -140,6 +158,7 @@ namespace DeskMadeline
                 ForeColor = palette.Text,
                 BackColor = Color.Transparent,
                 AutoSize = true,
+                MaximumSize = new Size(initialLabelW, 0),
                 Location = new Point(pad, 8),
             };
             titleLabel.MouseDown += HeaderMouseDown;
@@ -154,15 +173,17 @@ namespace DeskMadeline
                 ForeColor = palette.Secondary,
                 BackColor = Color.Transparent,
                 AutoSize = true,
+                MaximumSize = new Size(initialLabelW, 0),
                 Location = new Point(pad, 8 + em + 2),
             };
             hintLabel.MouseDown += HeaderMouseDown;
             hintLabel.MouseMove += HeaderMouseMove;
             hintLabel.MouseUp += HeaderMouseUp;
 
-            header.Controls.Add(closeButton);
             header.Controls.Add(titleLabel);
             header.Controls.Add(hintLabel);
+            header.Controls.Add(closeButton);
+            closeButton.BringToFront();
 
             scroller = new Panel
             {
@@ -433,14 +454,18 @@ namespace DeskMadeline
             {
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                if (hovered)
+                var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+                Color bg = hovered ? palette.Hover : palette.Control;
+                Color border = hovered ? palette.Accent : palette.ControlBorder;
+                using (GraphicsPath path = RoundedPath(rect, 6f))
+                using (var fill = new SolidBrush(bg))
+                using (var borderPen = new Pen(border, 1f))
                 {
-                    using GraphicsPath path = RoundedPath(new RectangleF(1, 1, Width - 2, Height - 2), 6f);
-                    using var fill = new SolidBrush(palette.Hover);
                     g.FillPath(fill, path);
+                    g.DrawPath(borderPen, path);
                 }
                 int pad = 9;
-                using var pen = new Pen(hovered ? palette.Text : palette.Secondary, 1.5f)
+                using var pen = new Pen(palette.Text, 1.6f)
                 {
                     StartCap = LineCap.Round,
                     EndCap = LineCap.Round,

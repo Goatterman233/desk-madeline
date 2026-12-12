@@ -398,9 +398,23 @@ static class DesktopBackportChecks
     static void CheckPaletteOrderAndLocalization()
     {
         var allKinds = Enum.GetValues<DesktopItemKind>();
-        Check("palette order covers all 35 DesktopItemKind values exactly once",
+        Check("palette order covers all 37 DesktopItemKind values exactly once",
+            allKinds.Length == 37 &&
             DesktopItemPaletteWindow.Order.Length == allKinds.Length &&
             DesktopItemPaletteWindow.Order.Distinct().Count() == allKinds.Length);
+        Check("palette order includes Theo Crystal and Seeker",
+            DesktopItemPaletteWindow.Order.Contains(DesktopItemKind.Theo) &&
+            DesktopItemPaletteWindow.Order.Contains(DesktopItemKind.Seeker));
+
+        bool closeOk = true;
+        foreach (int w in new[] { 260, 320, 420 })
+        {
+            Rectangle b = DesktopItemPaletteWindow.CloseButtonBounds(w, 46);
+            closeOk &= b.Width == DesktopItemPaletteWindow.CloseButtonSize &&
+                b.Height == DesktopItemPaletteWindow.CloseButtonSize &&
+                b.Left >= 0 && b.Top >= 0 && b.Right <= w && b.Bottom <= 46;
+        }
+        Check("palette close button bounds stay visible inside the header", closeOk);
 
         string prevLang = Loc.CurrentCode;
         try
@@ -414,7 +428,7 @@ static class DesktopBackportChecks
                 Loc.SetLanguage("zh");
                 zhOk &= Loc.T(key) != key;
             }
-            Check("all 35 desktop items have both English and Chinese localized names", enOk && zhOk);
+            Check("all 37 desktop items have both English and Chinese localized names", enOk && zhOk);
         }
         finally
         {

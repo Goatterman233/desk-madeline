@@ -87,16 +87,6 @@ namespace DeskMadeline
             if (paletteFront) handles.Add(itemPalette.Handle);
             if (compositionHost != null && compositionHost.IsHandleCreated) handles.Add(compositionHost.Handle);
             if (IsHandleCreated) handles.Add(Handle);
-            void Collect<T>(IEnumerable<T> windows) where T : Control
-            {
-                foreach (T window in windows)
-                    if (window.IsHandleCreated) handles.Add(window.Handle);
-            }
-            lock (gliderWindowLock) Collect(gliderWindows.Values);
-            lock (seekerWindowLock) Collect(seekerWindows.Values);
-            lock (pufferWindowLock) Collect(pufferWindows.Values);
-            lock (bumperWindowLock) Collect(bumperWindows.Values);
-            lock (theoWindowLock) Collect(theoWindows.Values);
             foreach (IntPtr handle in handles)
             {
                 bool outOfBand = (Win32.GetWindowLong(handle, Win32.GWL_EXSTYLE) & Win32.WS_EX_TOPMOST) == 0;
@@ -190,23 +180,6 @@ namespace DeskMadeline
                 courseButtons.Add(Loc.T("Course.Replay"), ReplayDesktopCourse);
                 courseButtons.Add(Loc.T("Course.Clear"), ClearDesktopCourse);
             }
-            page.Add(new FlyoutHeader(p, Loc.T("Menu.Spawn")));
-            var spawn = page.Add(new FlyoutButtons(p));
-            spawn.Add(Loc.T("Entity.Jellyfish"), () => Interlocked.Increment(ref pendingGliderSpawns));
-            spawn.Add(Loc.T("Entity.Seeker"), () => Interlocked.Increment(ref pendingSeekerSpawns));
-            spawn.Add(Loc.T("Entity.Theo"), () => Interlocked.Increment(ref pendingTheoSpawns));
-            spawn.Add(Loc.T("Entity.Bumper"), () => Interlocked.Increment(ref pendingBumperSpawns));
-            spawn.Add(Loc.T("Entity.Puffer"), () => Interlocked.Increment(ref pendingPufferSpawns));
-            // Clearing the lot is the common case and a click; one kind at a time folds out.
-            page.Add(new FlyoutButtons(p)).Add(Loc.T("Flyout.RemoveAll"),
-                () => Interlocked.Or(ref pendingRemoveAllEntities, 31));
-            FlyoutStack remove = f.Expander(page, "remove", Loc.T("Flyout.RemoveByType"), flyoutOpen, Save);
-            var removeKind = remove.Add(new FlyoutButtons(p));
-            removeKind.Add(Loc.T("Entity.Jellyfish"), () => Interlocked.Or(ref pendingRemoveAllEntities, 1));
-            removeKind.Add(Loc.T("Entity.Seeker"), () => Interlocked.Or(ref pendingRemoveAllEntities, 2));
-            removeKind.Add(Loc.T("Entity.Theo"), () => Interlocked.Or(ref pendingRemoveAllEntities, 4));
-            removeKind.Add(Loc.T("Entity.Bumper"), () => Interlocked.Or(ref pendingRemoveAllEntities, 8));
-            removeKind.Add(Loc.T("Entity.Puffer"), () => Interlocked.Or(ref pendingRemoveAllEntities, 16));
 
             // ---- Controls ----
             page = f.AddPage(Loc.T("Tab.Controls"), "\uE765");

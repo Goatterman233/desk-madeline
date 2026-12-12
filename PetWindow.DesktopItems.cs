@@ -430,6 +430,11 @@ namespace DeskMadeline
             desktopWorld.BaseSolids.AddRange(baseSolids);
             desktopWorld.Monitors.Clear();
             desktopWorld.DisplayFrames.Clear();
+            desktopWorld.VirtualBounds = new RectangleF(
+                virtualDesktop.Left / (float)GameScale,
+                virtualDesktop.Top / (float)GameScale,
+                virtualDesktop.Width / (float)GameScale,
+                virtualDesktop.Height / (float)GameScale);
             foreach (Screen screen in Screen.AllScreens)
             {
                 Rectangle wa = screen.WorkingArea;
@@ -474,7 +479,7 @@ namespace DeskMadeline
 
         void PrepareDesktopItems()
         {
-            desktopItems?.Prepare(player, desktopWorld, GameScale, holdables, bindPlayerCallbacks: false);
+            desktopItems?.Prepare(player, desktopWorld, GameScale, externalHoldables: null, bindPlayerCallbacks: false);
         }
 
         float AdvanceDesktopHeartPickup(float dt)
